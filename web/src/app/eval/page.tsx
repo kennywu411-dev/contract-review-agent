@@ -11,9 +11,11 @@ import {
   ReviewLongDialogView,
   ReviewView,
 } from "@/components/review-eval";
-import { TopNav } from "@/components/top-nav";
+import { AppShell } from "@/components/app-shell";
+import { CostView } from "@/components/cost-view";
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { TraceDrawer } from "@/components/trace-drawer";
-import { getJSON, pct, type RunDetail, type RunInfo } from "@/lib/api";
+import { getJSON, pct, type RunDetail, type RunInfo, STATIC } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 type Row = Record<string, unknown>;
@@ -275,7 +277,8 @@ function QuestionTable({ d, compare, onOpen }: { d: RunDetail; compare?: RunDeta
   );
 }
 
-export default function EvalPage() {
+/** 逐次运行浏览：选一次评测运行看指标，逐份合同可以打开 trace 回放。 */
+function RunBrowser() {
   const [runs, setRuns] = useState<RunInfo[]>([]);
   const [sel, setSel] = useState("");
   const [cmp, setCmp] = useState("");
@@ -308,14 +311,10 @@ export default function EvalPage() {
 
   const sameKind = runs.filter((r) => detail && r.kind === detail.kind && r.run !== sel);
   return (
-    <div className="flex min-h-dvh flex-col">
-      <TopNav />
-      <main className="mx-auto w-full max-w-6xl space-y-6 px-4 py-6">
+    <div className="space-y-6">
+      <div className="space-y-6">
         <div className="flex flex-wrap items-end gap-3">
-          <div>
-            <h1 className="text-xl font-semibold">评测看板</h1>
-            <p className="text-muted-foreground text-sm">合同场景：48 份构造合同；高校场景（方法验证）的运行也保留在列表里。每次运行的指标与 trace 都可回放</p>
-          </div>
+          <p className="text-muted-foreground text-sm">合同场景 48 份构造合同；高校场景（方法验证）的运行也保留在列表里。</p>
           <div className="ml-auto flex flex-wrap gap-2 text-sm">
             <label className="flex items-center gap-1.5">
               <span className="text-muted-foreground text-xs">运行</span>
@@ -362,8 +361,98 @@ export default function EvalPage() {
             )}
           </>
         )}
-      </main>
+      </div>
       {trace && detail && <TraceDrawer run={detail.run} traceId={trace} onClose={() => setTrace(null)} />}
     </div>
+  );
+}
+
+// 关键数字逐项来自 docs/numbers.md（金额测算 ADR 014、依据校验 ADR 008、难评测集 v2 ADR 013），不在前端重算
+const HEADLINE = [
+  { value: "132–133 / 133", label: "金额测算算对", sub: "60 份没参与调试的留出合同，两次运行；给出的金额 100% 分毫不差" },
+  { value: "6.6% → 0.8%", label: "无依据且没提示复核的意见", sub: "依据校验前后，122 条意见逐条评判；误拦 2.0%" },
+  { value: "75 / 75", label: "难评测集风险全部检出", sub: "60 份长合同植入 75 处风险，改进后的多 Agent 两次都是 100%" },
+  { value: "26 / 26", label: "算不了的条款没有硬算", sub: "背靠背付款、按实际损失计的违约金等，全部标“无法量化”" },
+];
+const VERSUS: [string, string, string][] = [
+  ["留出集算对的测算项（133 项，两次）", "133 · 132", "129–132"],
+  ["给出的金额分毫不差", "100%", "77–81%"],
+  ["同一份合同跑两次结论一致（300 项）", "299", "271–274"],
+  ["错的时候", "标“无法量化”或“需人工核对”", "差 10 倍的金额，没有任何提示"],
+];
+
+export default function EvalPage() {
+  return (
+    <AppShell title="评测">
+      <main className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-5xl space-y-10 px-4 py-10 md:px-8">
+          <div className="space-y-2">
+            <h1 className="text-2xl font-medium tracking-tight">评测</h1>
+            <p className="max-w-[65ch] text-sm leading-relaxed text-muted-foreground">
+              合同、公司、供应商台账都是构造的；每项评测的判定方式在跑之前写好，结果不好看也如实登记。全部数字和运行记录见 docs/numbers.md。
+            </p>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-6 gap-y-8 border-y py-8 lg:grid-cols-4">
+            {HEADLINE.map((h) => (
+              <div key={h.label} className="space-y-1">
+                <div className="font-mono text-2xl font-medium whitespace-nowrap tabular-nums tracking-tight">{h.value}</div>
+                <div className="text-sm">{h.label}</div>
+                <div className="text-xs leading-relaxed text-muted-foreground">{h.sub}</div>
+              </div>
+            ))}
+          </div>
+
+          <section className="space-y-3">
+            <h2 className="text-lg font-medium tracking-tight">金额：模型抄数字 + 规则代码计算，对比让模型直接算</h2>
+            <p className="max-w-[65ch] text-sm leading-relaxed text-muted-foreground">
+              准确率差不多，差在稳定性和出错的方式。第一版其实输给了直接算（调试集 129/138 对 135–138），修正加在规则一侧后才有下面的结果。
+            </p>
+            <div className="overflow-x-auto rounded-lg border">
+              <table className="w-full text-sm">
+                <thead className="bg-muted/40 text-left text-xs text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">留出集 60 份</th>
+                    <th className="px-3 py-2 text-right font-medium">抄数字 + 规则计算</th>
+                    <th className="px-3 py-2 text-right font-medium">模型直接给金额</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {VERSUS.map(([k, a, b]) => (
+                    <tr key={k}>
+                      <td className="px-3 py-2">{k}</td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">{a}</td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-muted-foreground">{b}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="space-y-3">
+            <h2 className="text-lg font-medium tracking-tight">详细数据</h2>
+            {STATIC ? (
+              <p className="text-sm text-muted-foreground">逐次运行的指标、每份合同的 trace 回放、成本与延迟分解要读运行记录，在线演示不带；本地运行 make demo 后在这里查看。</p>
+            ) : (
+            <Accordion multiple className="rounded-lg border px-4">
+              <AccordionItem value="runs">
+                <AccordionTrigger>逐次运行：每份合同的指标和 trace 回放</AccordionTrigger>
+                <AccordionContent>
+                  <RunBrowser />
+                </AccordionContent>
+              </AccordionItem>
+              <AccordionItem value="cost">
+                <AccordionTrigger>成本与延迟</AccordionTrigger>
+                <AccordionContent>
+                  <CostView />
+                </AccordionContent>
+              </AccordionItem>
+            </Accordion>
+            )}
+          </section>
+        </div>
+      </main>
+    </AppShell>
   );
 }

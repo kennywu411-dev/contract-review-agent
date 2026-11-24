@@ -1,12 +1,24 @@
-"""Web 后端（FastAPI）：合同审查与追问 SSE、法规问答 SSE、原文与高亮框、评测运行与 trace 回放。
+"""Web 后端（FastAPI）：合同审查与追问 SSE、法规问答 SSE、原文与高亮框、评测运行与 trace 回放，
+上传 Word / PDF 合同转文本、导出 Word 审查报告。
 
 只在本机 127.0.0.1 运行。所有文件访问都按白名单（sources.toml 的 doc_id、runs/ 下的目录名）。
+
+两种模式（环境变量 CRA_MODE）：
+- live（默认）：实时调用模型审查，需要 ANTHROPIC_API_KEY。
+- replay：不调用模型，重放 runs/demo/ 里录制的 6 份真实审查（replay.py），SSE 事件序列和数据形状
+  与实时模式相同；按录制时的节奏播放，CRA_REPLAY_SPEED 设倍速（默认 1）。只能审查录制过的示例合同，
+  /api/samples 只返回这 6 份，法规问答返回错误提示。
+  例：CRA_MODE=replay CRA_REPLAY_SPEED=3 uv run cra serve
+GET /api/health 返回 {"mode": "replay"|"live", "api_key": bool}。
+可选的 Langfuse 追踪（tracing.py，默认关闭）：设置 LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY 并
+uv sync --extra tracing 后，实时模式的每次审查上报一条 trace，见 docs/tracing.md。
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -15,16 +27,18 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
+from contract_review import replay, tracing
 from contract_review.config import DB_PATH, FEEDBACK_PATH, ROOT, TENANTS
 from contract_review.eval_retrieval import RUNS_DIR
 from contract_review.feedback import FeedbackStore, summarize
+from contract_review.replay import ReplayEngine, ReplayMiss
 from contract_review.review_memory import ReviewMemory
 from contract_review.sources import load_sources, raw_path
 
@@ -42,10 +56,13 @@ class AskBody(BaseModel):
 class ReviewBody(BaseModel):
     """首轮审查传 contract；追问传 question + session_id（合同和上一轮结果从会话里取）。"""
 
+    # 上限改动时同步 CONTRACT_MAX_CHARS
     contract: str | None = Field(default=None, min_length=1, max_length=20000)
     question: str | None = Field(default=None, min_length=1, max_length=2000)
     tenant: ClientTenant
     session_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    # 示例合同的 id（/api/samples 里的 id）：回放模式下全文对不上时按它匹配录制；实时模式不用
+    contract_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
 
 
 class FindingRef(BaseModel):
@@ -64,6 +81,34 @@ class FeedbackBody(BaseModel):
     finding: FindingRef
 
 
+class ReportFinding(BaseModel):
+    """一条审查意见 + 用户的决定。字段和 review / verified 事件里的意见一致，前端可以原样带上。"""
+
+    clause: str | None = Field(default=None, max_length=40)
+    risk_type: str = Field(max_length=40)
+    level: Literal["高", "中", "低"]
+    quote: str = Field(default="", max_length=4000)
+    reason: str = Field(default="", max_length=4000)
+    suggestion: str = Field(default="", max_length=4000)
+    citations: list[str] = Field(default_factory=list, max_length=30)
+    needs_human_review: bool = False
+    quant: dict | None = None  # 意见挂的金额测算：{status, keys, amount, reason}
+    decision: Literal["accept", "reject", "edit"]
+    edited_suggestion: str | None = Field(default=None, max_length=4000)  # decision=edit 时必填
+
+
+class ReportBody(BaseModel):
+    title: str = Field(default="", max_length=100)
+    our_name: str = Field(default="", max_length=100)
+    counterparty: str = Field(default="", max_length=100)
+    our_side: str = Field(default="", max_length=4)
+    summary: str = Field(default="", max_length=8000)
+    findings: list[ReportFinding] = Field(max_length=200)
+    citations: dict[str, dict] = Field(default_factory=dict)  # review 事件的 citations，原样带上
+    quant: dict | None = None  # review 事件的 quant（含 summary、items），原样带上
+
+
+CONTRACT_MAX_CHARS = 20000  # 和 ReviewBody.contract 的上限一致
 MAX_SESSIONS = 200  # 内存里最多保留这么多会话，超出就丢最早的（本地单机演示足够）
 
 
@@ -92,17 +137,21 @@ class RealEngine:
         from contract_review.pipeline import answer_question
         from contract_review.tools import ToolBox
         from contract_review.trace import save_trace
+        from contract_review.verify import HaikuVerifier
 
-        raw, ver = answer_question(
-            question,
-            tenant,
-            self.llm,
-            ToolBox(tenant, self.retriever, self.sql),
-            self.verifier,
-            on_step=on_step,
-            history=history,
-        )
-        save_trace(raw)
+        # 追踪关闭时 wrap 原样返回模型，下面和不追踪时完全一样
+        with tracing.Trace("ask", {"question": question, "tenant": tenant}) as t:
+            raw, ver = answer_question(
+                question,
+                tenant,
+                t.wrap(self.llm),
+                ToolBox(tenant, self.retriever, self.sql),
+                HaikuVerifier(t.wrap(self.verifier.llm, agent="verify")),
+                on_step=on_step,
+                history=history,
+            )
+            save_trace(raw)
+            t.finish({"kind": ver.kind, "trace_id": raw.trace.get("trace_id")})
         return raw, ver
 
     def close(self) -> None:
@@ -129,29 +178,41 @@ class RealEngine:
         from contract_review.review_agent import review_contract
         from contract_review.tools import ToolBox
 
-        if (not question or first_review) and self.review_mode == "multi":
-            # 首次整份审查：主审 + 专职审查员（ADR 012）；反问后用户补充的立场带给主审
-            r = review_contract_multi(
-                contract,
-                tenant,
-                self.llm,
-                lambda: ToolBox(tenant, self.retriever, self.sql),
-                on_step=on_step,
-                hint=question,
-            )
-        else:  # 追问只涉及个别条款或换视角重审，单 Agent 带历史回答
-            r = review_contract(
-                contract,
-                tenant,
-                self.llm,
-                ToolBox(tenant, self.retriever, self.sql),
-                on_step=on_step,
-                history=history,
-                question=question,
-            )
-        ver = review_verify.verify_review(r.to_dict(), self.review_verifier, tenant, contract)
-        r.trace["verify"] = asdict(ver)
-        trace.save_trace(r)
+        multi = (not question or first_review) and self.review_mode == "multi"
+        # 可选的 Langfuse 追踪：只把模型包一层再传进去，审查逻辑不变；关闭时 wrap 原样返回
+        with tracing.Trace(
+            "review",
+            {"contract": contract[:2000], "chars": len(contract), "question": question},
+            {"tenant": tenant, "mode": "multi" if multi else "single"},
+        ) as t:
+            llm = t.wrap(self.llm)
+            if multi:
+                # 首次整份审查：主审 + 专职审查员（ADR 012）；反问后用户补充的立场带给主审
+                r = review_contract_multi(
+                    contract,
+                    tenant,
+                    llm,
+                    lambda: ToolBox(tenant, self.retriever, self.sql),
+                    on_step=on_step,
+                    hint=question,
+                )
+            else:  # 追问只涉及个别条款或换视角重审，单 Agent 带历史回答
+                r = review_contract(
+                    contract,
+                    tenant,
+                    llm,
+                    ToolBox(tenant, self.retriever, self.sql),
+                    on_step=on_step,
+                    history=history,
+                    question=question,
+                )
+            verifier = self.review_verifier
+            if tracing.enabled():
+                verifier = review_verify.ReviewVerifier(t.wrap(verifier.llm, agent="verify"))
+            ver = review_verify.verify_review(r.to_dict(), verifier, tenant, contract)
+            r.trace["verify"] = asdict(ver)
+            trace.save_trace(r)
+            t.finish(tracing.review_output(r, ver))
         return r, ver
 
     def new_review_memory(self):
@@ -261,11 +322,30 @@ def _stage_row(trace: dict) -> dict:
     }
 
 
+def _error_message(e: Exception) -> str:
+    # 回放模式的提示是写给用户看的整句话，不加异常类名
+    return str(e) if isinstance(e, ReplayMiss) else f"{type(e).__name__}: {e}"
+
+
+def _has_api_key() -> bool:
+    from contract_review.llm import _load_dotenv
+
+    _load_dotenv()
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
 def create_app(
-    engine=None, review_mode: str = DEFAULT_REVIEW_MODE, feedback_path: Path = FEEDBACK_PATH
+    engine=None,
+    review_mode: str = DEFAULT_REVIEW_MODE,
+    feedback_path: Path = FEEDBACK_PATH,
+    mode: str | None = None,
 ) -> FastAPI:
+    """mode：live / replay；不传时读环境变量 CRA_MODE。回放模式不传 engine 时用 ReplayEngine。"""
     from fastapi.middleware.cors import CORSMiddleware
 
+    mode = mode or replay.mode()
+    if mode == "replay" and engine is None:
+        engine = ReplayEngine()
     state = {"engine": engine}
 
     @asynccontextmanager
@@ -312,28 +392,51 @@ def create_app(
     review_sessions: dict[str, dict] = {}  # session_id → {tenant, contract, memory, lock, reviewed}
     app.state.review_sessions = review_sessions
 
+    @app.get("/api/health")
+    def health():
+        return {"mode": mode, "api_key": _has_api_key()}
+
     @app.get("/api/samples")
     def samples():
-        """评测集里的构造合同，供演示时一键填入（不含金标准答案）。"""
-        from contract_review.contract_evalset import load_contracts
-        from contract_review.eval_quant import V3_PATH, load_v3
+        """评测集里的构造合同，供演示时一键填入（不含金标准答案）。
 
-        out = [
-            {
-                "id": c.id,
-                "title": c.title,
-                "tenant": c.tenant,
-                "our_name": c.our_name if not c.clarify else "",
-                "counterparty": c.counterparty if not c.clarify else "",
-                "text": c.text,
+        录制过回放的 6 份排最前（回放模式下只返回这 6 份），之后是采购金额测算集（ADR 014）
+        的前 12 份和 v1 评测集。每份带一句人话的 label 和演示的能力 tag；
+        录制过的 label 里的数字读自录制结果。"""
+        contracts = replay.evalset_contracts()
+        recs = replay.recordings()
+
+        def item(c: dict, label: str, tag: str, recorded: bool, followup: str = "") -> dict:
+            return {
+                "id": c["id"],
+                "title": c["title"],
+                "tenant": c["tenant"],
+                "our_name": c["our_name"] if not c["clarify"] else "",
+                "counterparty": c["counterparty"] if not c["clarify"] else "",
+                "text": c["text"],
                 "constructed": True,
+                "label": label,
+                "tag": tag,
+                "recorded": recorded,
+                "followup": followup,  # 回放模式下反问那份录制的回答，其他为空
             }
-            for c in load_contracts()
+
+        recorded = [
+            item(
+                contracts[cid],
+                replay.demo_label(rec, contracts[cid]),
+                replay.DEMO_TAGS.get(cid, "逐条审查"),
+                True,
+                replay.followup_of(rec),
+            )
+            for cid, rec in recs.items()
         ]
-        # 采购金额测算集（ADR 014）的前 12 份排在最前面：金额测算在这些合同上最有内容
-        keys = ("id", "title", "tenant", "our_name", "counterparty", "text", "constructed")
-        v3 = [{k: c[k] for k in keys} for c in load_v3()[:12]] if V3_PATH.exists() else []
-        return v3 + out
+        if mode == "replay":
+            return recorded
+        v3 = [c for c in contracts.values() if c["evalset"] == "v3"][:12]
+        v1 = [c for c in contracts.values() if c["evalset"] == "v1"]
+        rest = [item(c, *replay.plain_label(c), False) for c in v3 + v1 if c["id"] not in recs]
+        return recorded + rest
 
     @app.post("/api/review")
     async def review(body: ReviewBody):
@@ -351,6 +454,8 @@ def create_app(
             if not body.contract:
                 raise HTTPException(400, "请提供合同全文")
             contract = body.contract
+            if mode == "replay" and hasattr(get_engine(), "resolve"):
+                contract = get_engine().resolve(contract, body.contract_id)
             # 会话 id 由服务端签发（128 位随机，不可猜），客户端自带的 id 不采用
             sid = secrets.token_hex(16)
             eng = get_engine()
@@ -411,7 +516,7 @@ def create_app(
                 await queue.put(("review", data))
                 await queue.put(("verified", asdict(ver)))
             except Exception as e:  # 推给前端显示，不让连接挂住
-                await queue.put(("error", {"message": f"{type(e).__name__}: {e}"}))
+                await queue.put(("error", {"message": _error_message(e)}))
             finally:
                 release()
             await queue.put(("done", {}))
@@ -447,6 +552,57 @@ def create_app(
     def feedback_summary():
         return summarize(feedback.load())
 
+    @app.post("/api/extract")
+    async def extract(file: Annotated[UploadFile, File()]):
+        """上传 .docx / .pdf / .txt 合同，返回清洗后的纯文本（不保存文件）。"""
+        from contract_review.extract import MAX_BYTES, ExtractError, extract_text
+        from contract_review.multi_agent import split_contract
+
+        data = await file.read(MAX_BYTES + 1)  # 多读 1 字节就能判断是否超限，不把大文件全读进内存
+        try:
+            text = await asyncio.to_thread(extract_text, data, file.filename or "")
+        except ExtractError as e:
+            raise HTTPException(e.status, str(e)) from e
+        warnings = []
+        clauses = len(split_contract(text)[1])
+        if not clauses:
+            warnings.append(
+                "没有识别到“第一条”“第二条”这样的条款标题，审查时会退回单 Agent 审查整份合同"
+            )
+        if len(text) > CONTRACT_MAX_CHARS:
+            warnings.append(
+                f"合同超过 {CONTRACT_MAX_CHARS} 字，审查接口最多接受 {CONTRACT_MAX_CHARS} 字"
+            )
+        return {
+            "text": text,
+            "filename": file.filename,
+            "chars": len(text),
+            "clauses": clauses,
+            "warnings": warnings,
+        }
+
+    @app.post("/api/report.docx")
+    def report_docx(body: ReportBody):
+        """导出 Word 审查报告：只写采纳（accept）和改写（edit）的意见。"""
+        from urllib.parse import quote
+
+        from contract_review.report import DOCX_MIME, build_report
+
+        for f in body.findings:
+            if f.decision == "edit" and not (f.edited_suggestion or "").strip():
+                raise HTTPException(422, "改写的意见需要填写改写后的修改建议")
+        data = build_report(body.model_dump())
+        name = f"{body.title or '合同'}-审查报告.docx"
+        return Response(
+            data,
+            media_type=DOCX_MIME,
+            headers={
+                "Content-Disposition": (
+                    f"attachment; filename=\"report.docx\"; filename*=UTF-8''{quote(name)}"
+                )
+            },
+        )
+
     @app.get("/api/tenants")
     def tenants():
         return [{"id": k, "name": v} for k, v in TENANTS.items() if k != "common"]
@@ -476,7 +632,7 @@ def create_app(
                 )
                 await queue.put(("verified", asdict(ver)))
             except Exception as e:  # 推给前端显示，不让连接挂住
-                await queue.put(("error", {"message": f"{type(e).__name__}: {e}"}))
+                await queue.put(("error", {"message": _error_message(e)}))
             await queue.put(("done", {}))
 
         async def stream():

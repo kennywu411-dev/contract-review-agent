@@ -60,7 +60,8 @@ def _skip_without_local_data(items):
     from contract_review.config import DATA_DIR, ROOT
 
     no_corpus = not (DATA_DIR / "raw").is_dir()
-    no_runs = not (ROOT / "runs").is_dir()
+    # runs/demo/ 是回放录制，进仓库；评测运行记录（runs/<run>/summary.json）不进仓库
+    no_runs = not any((ROOT / "runs").glob("*/summary.json"))
     for item in items:
         name = item.originalname
         if no_corpus and name in _NEEDS_CORPUS:

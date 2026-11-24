@@ -1,15 +1,19 @@
 "use client";
 
-import { AlertTriangle, Calculator, Check, ChevronRight, Copy, FileText, Loader2, Pencil, SendHorizonal, ShieldCheck, UserCheck } from "lucide-react";
+import { AlertTriangle, Calculator, Check, ChevronRight, Copy, FileDown, Loader2, Pencil, SendHorizonal, UserCheck } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { AgentTrace } from "@/components/agent-trace";
 import { CiteChip } from "@/components/answer-view";
+import { AppShell, useHealth } from "@/components/app-shell";
+import { StartScreen } from "@/components/start-screen";
 import { SourceViewer } from "@/components/source-viewer";
 import { TableCitationView } from "@/components/table-citation";
-import { TopNav } from "@/components/top-nav";
-import { TraceSteps } from "@/components/trace-steps";
+import { Button } from "@/components/ui/button";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
-  FEEDBACK_LABELS,
+  type Decision,
+  downloadReport,
   type FeedbackLabel,
   type Finding,
   fmtMs,
@@ -19,6 +23,7 @@ import {
   type Quant,
   type QuantItem,
   review,
+  sameAnswer,
   type ReviewResult,
   RISK_TYPES,
   type Sample,
@@ -112,43 +117,58 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
-function FeedbackBar({ f, i, sessionId, reviewId }: { f: Finding; i: number; sessionId: string; reviewId: string }) {
-  const [label, setLabel] = useState<FeedbackLabel | null>(null);
-  const [saving, setSaving] = useState(false);
+const DECISIONS: { value: Decision["decision"]; text: string; feedback: FeedbackLabel }[] = [
+  { value: "accept", text: "采纳", feedback: "useful" },
+  { value: "edit", text: "改写建议", feedback: "useful" },
+  { value: "reject", text: "驳回", feedback: "not_risk" },
+];
+
+/**
+ * 人在回路：每条意见采纳、改写或驳回。只有采纳和改写的进导出的 Word 报告；
+ * 同时作为反馈记下来（采纳 = 有用，驳回 = 不是风险），汇总后补进评测集。
+ */
+function DecisionBar({
+  f, i, sessionId, reviewId, value, onChange,
+}: {
+  f: Finding; i: number; sessionId: string; reviewId: string; value?: Decision; onChange: (d: Decision | undefined) => void;
+}) {
   const [error, setError] = useState("");
-  const pick = (value: FeedbackLabel) => {
-    if (saving) return;
-    const prev = label;
-    setLabel(value);
-    setSaving(true);
+  const pick = (v: Decision["decision"] | undefined) => {
+    if (!v) return onChange(undefined);
+    onChange({ decision: v, edited_suggestion: v === "edit" ? (value?.edited_suggestion ?? f.suggestion) : undefined });
+    const fb = DECISIONS.find((d) => d.value === v)!.feedback;
+    if (!sessionId || !reviewId) return;
     setError("");
     sendFeedback({
       session_id: sessionId,
       review_id: reviewId,
       finding_index: i,
-      label: value,
+      label: fb,
       finding: { clause: f.clause, risk_type: f.risk_type, level: f.level },
-    })
-      .catch((e: Error) => {
-        setLabel(prev);
-        setError(e.message);
-      })
-      .finally(() => setSaving(false));
+    }).catch((e: Error) => setError(e.message));
   };
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-t pt-2 text-xs">
-      <span className="text-muted-foreground mr-1">这条意见</span>
-      {FEEDBACK_LABELS.map((o) => (
-        <button key={o.value} onClick={() => pick(o.value)} disabled={saving} aria-pressed={label === o.value}
-          className={cn(
-            "cursor-pointer rounded-md border px-2 py-0.5 transition-colors disabled:cursor-default",
-            label === o.value ? "bg-primary text-primary-foreground border-primary" : "hover:bg-muted",
-          )}>
-          {o.text}
-        </button>
-      ))}
-      {label && !saving && !error && <span className="text-muted-foreground inline-flex items-center gap-1"><Check className="size-3" />已记录</span>}
-      {error && <span className="text-destructive">{error}</span>}
+    <div className="space-y-2 border-t pt-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="text-muted-foreground">这条意见</span>
+        <ToggleGroup size="sm" variant="outline" value={value ? [value.decision] : []} onValueChange={(v: string[]) => pick(v[0] as Decision["decision"] | undefined)} aria-label="处理这条意见">
+          {DECISIONS.map((d) => (
+            <ToggleGroupItem key={d.value} value={d.value} className="px-2.5">
+              {d.text}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+        {error && <span className="text-destructive">{error}</span>}
+      </div>
+      {value?.decision === "edit" && (
+        <textarea
+          aria-label="改写后的修改建议"
+          value={value.edited_suggestion ?? ""}
+          onChange={(e) => onChange({ decision: "edit", edited_suggestion: e.target.value })}
+          rows={3}
+          className="w-full resize-y rounded-md border bg-background p-2 text-sm leading-relaxed outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+        />
+      )}
     </div>
   );
 }
@@ -281,13 +301,17 @@ function QuantSummary({ quant, findings, onClause }: { quant: Quant; findings: F
 }
 
 function FindingCard({
-  f, i, result, active, onCite, onClause, sessionId,
+  f, i, result, active, onCite, onClause, sessionId, decision, onDecide,
 }: {
   f: Finding; i: number; result: ReviewResult; active: string | null;
   onCite: (cid: string) => void; onClause: (no: string) => void; sessionId: string;
+  decision?: Decision; onDecide: (d: Decision | undefined) => void;
 }) {
   return (
-    <article className="bg-card space-y-2 rounded-xl border p-4" aria-label={`意见 ${i + 1}`}>
+    <article
+      className={cn("bg-card space-y-2 rounded-xl border p-4 transition-opacity", decision?.decision === "reject" && "opacity-55")}
+      aria-label={`意见 ${i + 1}`}
+    >
       <header className="flex flex-wrap items-center gap-2 text-sm">
         <span className="text-muted-foreground font-mono text-xs">#{i + 1}</span>
         <button onClick={() => f.clause && onClause(f.clause)} disabled={!f.clause}
@@ -324,23 +348,22 @@ function FindingCard({
         </div>
         <p className="text-sm leading-relaxed whitespace-pre-wrap">{f.suggestion}</p>
       </div>
-      {sessionId && result.trace?.trace_id && <FeedbackBar f={f} i={i} sessionId={sessionId} reviewId={result.trace.trace_id} />}
+      <DecisionBar f={f} i={i} sessionId={sessionId} reviewId={result.trace?.trace_id ?? ""} value={decision} onChange={onDecide} />
     </article>
   );
 }
 
-function TurnFooter({ turn }: { turn: Turn }) {
+/** 审查小结：多 Agent 时是各组小结拼起来的，默认只露三行，金额汇总和逐条意见才是重点。 */
+function Summary({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
-  const r = turn.result, v = turn.verified;
+  if (!text.trim()) return null;
   return (
-    <div className="border-t pt-2">
-      <button onClick={() => setOpen((o) => !o)} aria-expanded={open}
-        className="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1 text-xs">
+    <div className="text-sm">
+      <p className={cn("text-muted-foreground leading-relaxed whitespace-pre-line", !open && "line-clamp-3")}>{text}</p>
+      <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="text-muted-foreground hover:text-foreground mt-1 inline-flex cursor-pointer items-center gap-1 text-xs">
         <ChevronRight className={cn("size-3.5 transition-transform", open && "rotate-90")} />
-        agent 过程（{turn.steps.length} 步）
-        {r && v && <span className="ml-2">共 {fmtMs(r.latency_ms + v.latency_ms)} · {fmtUsd(r.cost_usd + v.cost_usd)}</span>}
+        {open ? "收起小结" : "展开各组小结"}
       </button>
-      {open && <div className="mt-2"><TraceSteps steps={turn.steps} /></div>}
     </div>
   );
 }
@@ -348,6 +371,7 @@ function TurnFooter({ turn }: { turn: Turn }) {
 export default function ReviewPage() {
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [samples, setSamples] = useState<Sample[]>([]);
+  const [contractId, setContractId] = useState<string>();
   const [tenant, setTenant] = useState("huaxin");
   const [contract, setContract] = useState("");
   const [editing, setEditing] = useState(true);
@@ -356,6 +380,11 @@ export default function ReviewPage() {
   const [open, setOpen] = useState<{ turnId: number; cid: string } | null>(null);
   const [activeClause, setActiveClause] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState(""); // 服务端在首轮审查时签发
+  const [decisions, setDecisions] = useState<Record<number, Decision>>({});
+  const [title, setTitle] = useState("");
+  const { health } = useHealth();
+  const replay = health?.mode === "replay";
+  const followup = samples.find((s) => s.id === contractId)?.followup;
   const bottom = useRef<HTMLDivElement>(null);
   const busy = turns.some((t) => !t.done);
 
@@ -371,11 +400,12 @@ export default function ReviewPage() {
   const lastReview = [...turns].reverse().find((t) => t.result?.kind === "review");
   const findings = lastReview?.verified?.findings.length ? lastReview.verified.findings : (lastReview?.result?.findings ?? []);
 
-  const run = (body: { contract?: string; question?: string }, question = "") => {
+  // as：立场（我方公司）。点示例合同时 tenant 的 state 还没更新，直接传进来
+  const run = (body: { contract?: string; question?: string; contract_id?: string }, question = "", as = tenant) => {
     const id = Date.now();
     setTurns((ts) => [...ts, { id, question, steps: [], done: false }]);
     const patch = (f: (t: Turn) => Turn) => setTurns((ts) => ts.map((t) => (t.id === id ? f(t) : t)));
-    review({ ...body, tenant, session_id: body.question ? sessionId : undefined }, (e) => {
+    review({ ...body, tenant: as, session_id: body.question ? sessionId : undefined }, (e) => {
       if (e.event === "session") setSessionId(e.data.session_id);
       else if (e.event === "step") patch((t) => ({ ...t, steps: [...t.steps, e.data] }));
       else if (e.event === "review") patch((t) => ({ ...t, result: e.data }));
@@ -385,15 +415,28 @@ export default function ReviewPage() {
     });
   };
 
-  const start = () => {
-    if (!contract.trim() || busy) return;
+  const start = (text: string, name = "", as = tenant, contractId?: string) => {
+    if (!text.trim() || busy) return;
     // 每份合同一个新会话，id 由服务端在 session 事件里下发
+    setContract(text);
+    setTitle(name);
+    setContractId(contractId);
     setSessionId("");
     setTurns([]);
+    setDecisions({});
     setOpen(null);
     setActiveClause(null);
     setEditing(false);
-    run({ contract });
+    run({ contract: text, contract_id: contractId }, "", as);
+  };
+
+  const reset = () => {
+    setEditing(true);
+    setTurns([]);
+    setDecisions({});
+    setOpen(null);
+    setActiveClause(null);
+    setSessionId("");
   };
 
   const ask = (q: string) => {
@@ -410,124 +453,148 @@ export default function ReviewPage() {
 
   const openTurn = turns.find((t) => t.id === open?.turnId);
   const citation = open && openTurn?.result?.citations[open.cid];
-  const tenantName = tenants.find((s) => s.id === tenant)?.name ?? tenant;
+  const reviewFindings = lastReview ? (lastReview.verified?.findings.length ? lastReview.verified.findings : (lastReview.result?.findings ?? [])) : [];
+  const adopted = reviewFindings.filter((_, i) => decisions[i] && decisions[i].decision !== "reject").length;
+  const sample = samples.find((x) => x.text === contract);
+
+  const exportReport = () => {
+    if (!lastReview?.result) return;
+    const r = lastReview.result;
+    downloadReport({
+      title: title || sample?.title || "采购合同",
+      our_name: sample?.our_name || tenants.find((t) => t.id === tenant)?.name || "",
+      counterparty: sample?.counterparty || "",
+      our_side: r.our_side,
+      summary: r.summary,
+      findings: reviewFindings.flatMap((f, i) => (decisions[i] ? [{ ...f, ...decisions[i] }] : [])),
+      citations: r.citations,
+      quant: quantOf(r),
+    }).catch((e: Error) => alert(e.message));
+  };
+
+  if (editing && turns.length === 0) {
+    return (
+      <AppShell key="start" title="合同审查">
+        <StartScreen
+          samples={samples}
+          tenants={tenants}
+          tenant={tenant}
+          onTenant={setTenant}
+          replay={replay}
+          onPick={(x) => {
+            setTenant(x.tenant);
+            start(x.text, x.title, x.tenant, x.id);
+          }}
+          onStart={(text) => start(text)}
+        />
+      </AppShell>
+    );
+  }
 
   return (
-    <div className="flex h-dvh flex-col">
-      <TopNav />
+    <AppShell
+      key="review"
+      defaultOpen={false}
+      title={
+        <span className="text-muted-foreground">
+          <span className="text-foreground">{title || sample?.title || "合同审查"}</span>
+          {lastReview?.result && <span className="ml-2 text-xs">我方是{lastReview.result.our_side}方</span>}
+        </span>
+      }
+      actions={
+        <div className="flex items-center gap-1">
+          <Button variant="ghost" size="sm" onClick={exportReport} disabled={!lastReview?.result || adopted === 0} title={adopted === 0 ? "先在意见下面点“采纳”或“改写建议”" : undefined}>
+            <FileDown />
+            导出 Word{adopted ? `（${adopted} 条）` : ""}
+          </Button>
+          <Button variant="ghost" size="sm" onClick={reset} disabled={busy}>
+            <Pencil />
+            换一份合同
+          </Button>
+        </div>
+      }
+    >
       <div className={cn("grid min-h-0 flex-1 grid-cols-1", citation ? "xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(380px,32%)]" : "lg:grid-cols-2")}>
-        {/* 左：合同 */}
-        <section className="flex min-h-0 flex-col border-r" aria-label="合同原文">
-          <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2">
-            <FileText className="text-muted-foreground size-4" />
-            <label className="sr-only" htmlFor="tenant">我方公司</label>
-            <select id="tenant" value={tenant} disabled={!editing}
-              onChange={(e) => setTenant(e.target.value)}
-              className="bg-background h-8 cursor-pointer rounded-md border px-2 text-sm disabled:opacity-60">
-              {tenants.map((s) => <option key={s.id} value={s.id}>我方：{s.name}</option>)}
-            </select>
-            {editing ? (
-              <>
-                <label className="sr-only" htmlFor="sample">示例合同</label>
-                <select id="sample" value="" onChange={(e) => {
-                  const s = samples.find((x) => x.id === e.target.value);
-                  if (s) { setTenant(s.tenant); setContract(s.text); }
-                }} className="bg-background h-8 max-w-56 cursor-pointer rounded-md border px-2 text-sm">
-                  <option value="">载入示例合同（构造）…</option>
-                  {samples.map((s) => <option key={s.id} value={s.id}>{s.id} · {s.title}</option>)}
-                </select>
-                <button onClick={start} disabled={!contract.trim() || busy}
-                  className="bg-primary text-primary-foreground ml-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-3 text-sm disabled:cursor-not-allowed disabled:opacity-40">
-                  <ShieldCheck className="size-4" />开始审查
-                </button>
-              </>
-            ) : (
-              <button onClick={() => { setEditing(true); setTurns([]); setOpen(null); setActiveClause(null); setSessionId(""); }} disabled={busy}
-                className="hover:bg-accent ml-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-3 text-sm disabled:opacity-40">
-                <Pencil className="size-3.5" />换一份合同
-              </button>
-            )}
-          </div>
+        {/* 左：合同原文，有意见的条款高亮 */}
+        <section className="hidden min-h-0 flex-col border-r lg:flex" aria-label="合同原文">
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
-            {editing ? (
-              <>
-                <label className="sr-only" htmlFor="contract">合同全文</label>
-                <textarea id="contract" value={contract} maxLength={20000}
-                  onChange={(e) => setContract(e.target.value)}
-                  placeholder={`粘贴合同全文（条款以"第一条""第二条"开头），或从上方载入一份构造的示例合同。\n审查立场：${tenantName}。`}
-                  className="bg-background focus-visible:ring-ring h-full min-h-80 w-full resize-none rounded-md border p-3 text-sm leading-7 outline-none focus-visible:ring-2" />
-              </>
-            ) : (
-              <>
-                {lastReview?.result && (
-                  <p className="text-muted-foreground mb-2 text-xs">
-                    高亮按“我方是{lastReview.result.our_side}方”的审查结果
-                    {turns.filter((t) => t.result?.kind === "review").length > 1 && "（已按追问重新审查）"}
-                  </p>
-                )}
-                <ContractView text={contract} findings={findings} active={activeClause} onPick={pickClause} />
-              </>
+            {lastReview?.result && (
+              <p className="text-muted-foreground mb-2 text-xs">
+                高亮按“我方是{lastReview.result.our_side}方”的审查结果
+                {turns.filter((t) => t.result?.kind === "review").length > 1 && "（已按追问重新审查）"}
+              </p>
             )}
+            <ContractView text={contract} findings={findings} active={activeClause} onPick={pickClause} />
           </div>
         </section>
 
-        {/* 中：审查意见与追问 */}
+        {/* 中：Agent 执行过程、金额汇总、逐条意见、追问 */}
         <main className="flex min-h-0 flex-col" aria-label="审查意见">
           <div className="min-h-0 flex-1 overflow-y-auto">
             <div className="space-y-5 px-4 py-5">
-              {turns.length === 0 && (
-                <div className="space-y-3 py-8">
-                  <h1 className="text-2xl font-semibold tracking-tight">站在{tenantName.replace("（构造）", "")}的立场审合同</h1>
-                  <p className="text-muted-foreground text-sm leading-relaxed">
-                    逐条找出对我方不利的条款，给出风险类型、等级和可直接替换的修改建议；每条意见都挂着《民法典》、合同编通则解释、民事诉讼法或本公司审查规范的原文，点编号看原文。单价会经 MetricLens 只读查询供应商台账比对历史价。依据核实不了的意见不删除，标“转法务复核”。
-                  </p>
-                  <p className="text-muted-foreground text-xs">演示数据（示例合同、三家公司及其规范、供应商台账）均为构造。</p>
-                </div>
-              )}
               {turns.map((t) => (
                 <section key={t.id} className="space-y-3">
                   {t.question && (
                     <div className="flex justify-end">
-                      <p className="bg-primary/10 max-w-[85%] rounded-2xl rounded-br-sm px-4 py-2 text-sm">{t.question}</p>
+                      <p className="bg-secondary max-w-[85%] rounded-lg px-4 py-2 text-sm">{t.question}</p>
                     </div>
                   )}
-                  {t.error && <p className="text-destructive text-sm">出错了：{t.error}</p>}
-                  {!t.done && (
+                  {(t.steps.length > 0 || !t.done) && t.result?.kind !== "followup" && (
+                    <AgentTrace steps={t.steps} verified={t.verified} running={!t.done} hasResult={!!t.result} />
+                  )}
+                  {t.error && <p role="alert" className="text-destructive text-sm">出错了：{t.error}</p>}
+                  {!t.done && t.result?.kind === "followup" && (
                     <p className="text-muted-foreground inline-flex items-center gap-2 text-sm">
                       <Loader2 className="size-4 animate-spin" />
-                      {t.result ? "正在核对每条意见的依据…" : t.steps.length ? `第 ${t.steps.length} 步完成：已检索 ${t.steps.flatMap((s) => s.tool_calls).length} 次，继续审查…` : "通读合同、检索依据中…"}
+                      正在回答追问…
                     </p>
                   )}
                   {t.result?.kind === "clarify" && (
                     <div className="bg-card space-y-3 rounded-xl border p-4">
                       <p className="text-sm">{t.result.clarification}</p>
                       <div className="flex gap-2">
-                        {["甲", "乙"].map((s) => (
-                          <button key={s} onClick={() => ask(`我方是${s}方。`)} disabled={busy}
-                            className="hover:bg-accent cursor-pointer rounded-full border px-3 py-1.5 text-sm disabled:opacity-40">我方是{s}方</button>
+                        {["甲", "乙"].map((x) => (
+                          <Button
+                            key={x}
+                            variant="outline"
+                            size="sm"
+                            className="rounded-full"
+                            onClick={() => ask(`我方是${x}方。`)}
+                            disabled={busy || (replay && !!followup && !sameAnswer(`我方是${x}方。`, followup))}
+                          >
+                            我方是{x}方
+                          </Button>
                         ))}
                       </div>
+                      {replay && followup && <p className="text-muted-foreground text-xs">回放模式只录了回答“{followup}”的那一轮</p>}
                     </div>
                   )}
                   {t.result?.kind === "review" && (
                     <>
                       <div className="flex flex-wrap items-center gap-2 text-sm">
-                        <span className="font-medium">我方：{t.result.our_side}方</span>
+                        <span className="font-medium">{(t.verified?.findings ?? t.result.findings).length} 条意见</span>
                         {(["高", "中", "低"] as const).map((l) => {
                           const n = (t.verified?.findings ?? t.result!.findings).filter((f) => f.level === l).length;
                           return n ? <span key={l} className={cn("rounded px-1.5 py-0.5 text-xs", LEVEL[l].badge)}>{l} {n}</span> : null;
                         })}
                         {t.verified && t.verified.flagged > 0 && (
-                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs text-sky-700 dark:text-sky-400">校验转人工 {t.verified.flagged}</span>
+                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs text-sky-700 dark:text-sky-400">转法务复核 {t.verified.flagged}</span>
                         )}
                       </div>
-                      <p className="text-muted-foreground text-sm whitespace-pre-line">{t.result.summary}</p>
                       {quantOf(t.result) && (
                         <QuantSummary quant={quantOf(t.result)!} findings={t.verified?.findings.length ? t.verified.findings : t.result.findings} onClause={pickClause} />
                       )}
+                      <Summary text={t.result.summary} />
                       {(t.verified?.findings.length ? t.verified.findings : t.result.findings).map((f, i) => (
                         <FindingCard key={i} f={f} i={i} result={t.result!} active={open?.turnId === t.id ? open.cid : null}
-                          onCite={(cid) => setOpen({ turnId: t.id, cid })} onClause={pickClause} sessionId={sessionId} />
+                          onCite={(cid) => setOpen({ turnId: t.id, cid })} onClause={pickClause} sessionId={sessionId}
+                          decision={t === lastReview ? decisions[i] : undefined}
+                          onDecide={(d) => t === lastReview && setDecisions((ds) => {
+                            const next = { ...ds };
+                            if (d) next[i] = d;
+                            else delete next[i];
+                            return next;
+                          })} />
                       ))}
                       {t.result.findings.length === 0 && <p className="text-sm">没有发现对我方明显不利的条款。</p>}
                     </>
@@ -548,30 +615,33 @@ export default function ReviewPage() {
                     </div>
                   )}
                   {t.result?.kind === "fallback" && <p className="text-sm">这次没有得到完整的审查结果，请重试或转人工审查。</p>}
-                  {(t.steps.length > 0 || t.result) && <TurnFooter turn={t} />}
+                  {t.done && t.result && (
+                    <p className="font-mono text-xs text-muted-foreground tabular-nums">
+                      {fmtMs(t.result.latency_ms + (t.verified?.latency_ms ?? 0))} · {fmtUsd(t.result.cost_usd + (t.verified?.cost_usd ?? 0))}
+                      {replay && " · 回放"}
+                    </p>
+                  )}
                 </section>
               ))}
               <div ref={bottom} />
             </div>
           </div>
-          {!editing && (
-            <form onSubmit={(e) => { e.preventDefault(); ask(input); }} className="border-t p-3">
-              <div className="flex items-end gap-2">
-                <label className="sr-only" htmlFor="q">追问</label>
-                <textarea id="q" value={input} maxLength={2000} rows={1}
-                  placeholder="追问，例如：你列的第 2 条意见怎么改？ / 换成乙方视角再看一遍"
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); ask(input); }
-                  }}
-                  className="bg-background focus-visible:ring-ring min-h-10 flex-1 resize-none rounded-md border px-3 py-2 text-sm outline-none focus-visible:ring-2" />
-                <button type="submit" disabled={busy || !input.trim() || !lastReview && !turns.some((t) => t.result?.kind === "clarify")} aria-label="发送"
-                  className="bg-primary text-primary-foreground inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-md disabled:cursor-not-allowed disabled:opacity-40">
-                  {busy ? <Loader2 className="size-4 animate-spin" /> : <SendHorizonal className="size-4" />}
-                </button>
-              </div>
-            </form>
-          )}
+          <form onSubmit={(e) => { e.preventDefault(); ask(input); }} className="border-t p-3">
+            <div className="flex items-end gap-2 rounded-xl border bg-card px-3 py-2 focus-within:border-primary/40">
+              <label className="sr-only" htmlFor="q">追问</label>
+              <textarea id="q" value={input} maxLength={2000} rows={1}
+                placeholder="追问，例如：第 2 条意见怎么改？ / 换成乙方视角再看一遍"
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); ask(input); }
+                }}
+                className="max-h-32 min-h-9 flex-1 resize-none bg-transparent py-1.5 text-sm outline-none" />
+              <Button type="submit" size="icon" className="size-8" aria-label="发送"
+                disabled={busy || !input.trim() || (!lastReview && !turns.some((t) => t.result?.kind === "clarify"))}>
+                {busy ? <Loader2 className="animate-spin" /> : <SendHorizonal />}
+              </Button>
+            </div>
+          </form>
         </main>
 
         {citation && open && (
@@ -585,6 +655,6 @@ export default function ReviewPage() {
           </div>
         )}
       </div>
-    </div>
+    </AppShell>
   );
 }

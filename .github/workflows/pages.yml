@@ -1,9 +1,11 @@
 name: Pages
 
+# 在线演示就是 web/ 这个前端本身：静态导出，GET 读 web/public/static-api/ 里导出的数据，
+# 审查在浏览器里重放 runs/demo 的录制。重新导出：scripts/export_static_site.py
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/pages.yml"]
+    paths: ["web/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -23,8 +25,22 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build static site
+        working-directory: web
+        env:
+          NEXT_PUBLIC_STATIC: "1"
+          NEXT_PUBLIC_BASE_PATH: /${{ github.event.repository.name }}
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          touch out/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: web/out
       - id: deployment
         uses: actions/deploy-pages@v4

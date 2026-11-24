@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { AnswerView } from "@/components/answer-view";
 import { TableCitationView } from "@/components/table-citation";
 import { SourceViewer } from "@/components/source-viewer";
-import { TopNav } from "@/components/top-nav";
+import { AppShell } from "@/components/app-shell";
 import { TraceSteps } from "@/components/trace-steps";
 import { type AgentAnswer, ask, fmtMs, fmtUsd, getJSON, type Tenant, type Step, type Verified } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -124,8 +124,7 @@ export default function LawAskPage() {
   const tenantName = tenants.find((s) => s.id === tenant)?.name ?? tenant;
 
   return (
-    <div className="flex h-dvh flex-col">
-      <TopNav />
+    <AppShell title="法规问答">
       <div className={cn("grid min-h-0 flex-1", citation ? "lg:grid-cols-[minmax(0,1fr)_minmax(420px,46%)]" : "grid-cols-1")}>
         <main className="flex min-h-0 flex-col">
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -224,6 +223,6 @@ export default function LawAskPage() {
             <TableCitationView id={open.cid} c={citation} onClose={() => setOpen(null)} />
           ))}
       </div>
-    </div>
+    </AppShell>
   );
 }

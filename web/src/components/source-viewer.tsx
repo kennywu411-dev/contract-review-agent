@@ -121,11 +121,15 @@ function HtmlDocView({ docId, seqs }: { docId: string; seqs: number[] }) {
 
 export function SourceViewer({ id, citation, onClose }: { id: string; citation: DocCitation; onClose: () => void }) {
   const [hl, setHl] = useState<Highlight | null>(null);
+  const [failed, setFailed] = useState(false);
   const [pageIdx, setPageIdx] = useState(0);
   useEffect(() => {
     setHl(null);
+    setFailed(false);
     setPageIdx(0);
-    getJSON<Highlight>(`/api/highlight?chunk_id=${encodeURIComponent(citation.chunk_id)}`).then(setHl).catch(() => setHl(null));
+    getJSON<Highlight>(`/api/highlight?chunk_id=${encodeURIComponent(citation.chunk_id)}`)
+      .then(setHl)
+      .catch(() => setFailed(true));
   }, [citation.chunk_id]);
 
   const pages = hl?.pages.length ? hl.pages : citation.pages;
@@ -159,7 +163,14 @@ export function SourceViewer({ id, citation, onClose }: { id: string; citation: 
         </button>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {!hl ? (
+        {failed ? (
+          // 定位不到原文页（在线演示没有原始文件）：直接显示引用片段；示范文本有版权，只给名称和条目
+          (citation as DocCitation & { copyright?: boolean }).copyright || !citation.text ? (
+            <p className="text-muted-foreground text-sm">官方合同示范文本有版权，在线演示只显示名称和条目编号；本地运行可以看到原文和高亮。</p>
+          ) : (
+            <p className="-mx-1 rounded bg-yellow-300/20 px-2 py-1.5 text-sm leading-relaxed whitespace-pre-wrap ring-1 ring-yellow-400/60">{citation.text}</p>
+          )
+        ) : !hl ? (
           <p className="text-muted-foreground text-sm">定位原文…</p>
         ) : hl.kind === "pdf" ? (
           <PdfPageView docId={hl.doc_id} page={pages[pageIdx]} boxes={hl.boxes} />

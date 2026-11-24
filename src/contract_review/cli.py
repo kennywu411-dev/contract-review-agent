@@ -743,10 +743,19 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
     if not WEB_DIST.exists():
         print("提示：web/out 不存在，只启动 API。构建前端：cd web && npm install && npm run build")
-    print(
-        f"Contract Risk Review Agent：http://{args.host}:{args.port}"
-        f"（审查方式：{args.review_mode}；首次请求会加载检索模型，约 20 秒）"
-    )
+    from contract_review import replay
+
+    if replay.mode() == "replay":
+        print(
+            f"Contract Risk Review Agent（回放模式）：http://{args.host}:{args.port}"
+            f"（重放 runs/demo 的 {len(replay.recordings())} 份录制，不调用模型；"
+            f"倍速 {replay.speed():g}，用 CRA_REPLAY_SPEED 调整）"
+        )
+    else:
+        print(
+            f"Contract Risk Review Agent：http://{args.host}:{args.port}"
+            f"（审查方式：{args.review_mode}；首次请求会加载检索模型，约 20 秒）"
+        )
     uvicorn.run(
         create_app(review_mode=args.review_mode),
         host=args.host,

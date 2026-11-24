@@ -8,5 +8,9 @@ data/raw/
 *.db
 *.sqlite
 data/index/
-runs/
+# 评测运行记录不入库；runs/demo 是回放模式（CRA_MODE=replay）用的 6 份录制，入库
+runs/*
+!runs/demo/
 data/feedback/
+test-results/
+playwright-report/

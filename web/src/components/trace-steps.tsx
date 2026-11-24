@@ -15,7 +15,7 @@ const TOOL = {
   ledger_lookup: { label: "查台账均价（MetricLens MCP）", icon: Database },
 } as const;
 
-function ToolCallView({ call }: { call: Step["tool_calls"][number] }) {
+export function ToolCallView({ call }: { call: Step["tool_calls"][number] }) {
   const [open, setOpen] = useState(false);
   const meta = TOOL[call.name as keyof typeof TOOL] ?? { label: call.name, icon: FileSearch };
   const Icon = meta.icon;
