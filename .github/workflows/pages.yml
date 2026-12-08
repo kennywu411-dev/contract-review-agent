@@ -39,7 +39,7 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           touch out/.nojekyll
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: web/out
       - id: deployment
